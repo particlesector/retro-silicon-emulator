@@ -230,6 +230,23 @@ void interrupt_with_pending_load() {
     check(cpu.state().cause == 0x400 && cpu.state().epc == reset_vector + 16
           && cpu.state().status == 0x00400404, "interrupt COP0 state incorrect");
 }
+
+void geometry_coprocessor() {
+    TestBus bus{
+        0x3c014040, // lui r1, 0x4040
+        0x40816000, // mtc0 r1, Status
+        0x24020003, // addiu r2, r0, 3
+        0x48824800, // mtc2 r2, IR1
+        0x4a000028, // sqr
+        0x48034800, // mfc2 r3, IR1
+        0x24640000, // addiu r4, r3, 0
+        0x24650000, // addiu r5, r3, 0
+    };
+    R3000a cpu(bus);
+    run(cpu, 8);
+    check(cpu.state().gpr[4] == 0 && cpu.state().gpr[5] == 9,
+          "COP2 arithmetic or delayed data-register read incorrect");
+}
 } // namespace
 
 int main() {
@@ -243,6 +260,7 @@ int main() {
         link_and_return();
         precise_exceptions();
         interrupt_with_pending_load();
+        geometry_coprocessor();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

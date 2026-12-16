@@ -75,12 +75,51 @@ first enters acceptance in PS1-2. [PS1 CPU](https://psx-spx.consoledev.net/dev/p
 
 ## PS1-2 · Native GPU, BIOS and digital pad
 
-- [ ] Verify GTE arithmetic and flags, GPU command and DMA ordering, VRAM
+- [x] Verify GTE arithmetic and flags, GPU command and DMA ordering, VRAM
   transfers and readback, texture lookup, blending, dithering and display
   timing with headless fixtures and reference results.
-- [ ] Cold boot a verified external BIOS to its menu with no disc. Navigate
+- [x] Cold boot a verified external BIOS to its menu with no disc. Navigate
   with a digital pad and reproduce the captured frames and interrupt order
   across repeated runs. Modern display output is covered by PS1-5.
+
+Windows x64 headless Debug and Release passed 36/36 CTest tests with MSVC
+19.44.35228 and Windows SDK 10.0.26100.0. The three PS1 test targets also passed
+in a Release build compiled with `/W4 /WX`. Fixtures check GTE projection,
+saturation and FIFO behavior, raster coverage and texture rules, timed NTSC
+and PAL blanking, and GPU DMA packet order and readback. The board fixtures
+also exercise instruction cache invalidation and retain the PS1-1 regressions.
+[GTE reference](https://psx-spx.consoledev.net/geometrytransformationenginegte/) ·
+[GPU reference](https://psx-spx.consoledev.net/graphicsprocessingunitgpu/) ·
+[Controller protocol](https://psx-spx.consoledev.net/controllersandmemorycards/)
+
+The external BIOS was the North American SCPH-7001 v4.1 (`ps-41a`), SHA-1
+`14df4f6c1e367ce097c11deae21566b4fe5647a9`. Each checkpoint was reproduced
+from cold reset twice. The runs produced byte-identical 640×478 PPM captures
+and identical interrupt-transition counts and digests. The interrupt digest
+covers each change to the interrupt status register with its board tick.
+[BIOS hash reference](https://github.com/libretro/libretro-database/blob/master/dat/System.dat)
+
+| Checkpoint | Capture tick | Digital pad pulse | Interrupt transitions | Interrupt digest | RGB digest |
+| --- | ---: | --- | ---: | --- | --- |
+| Main Menu, Memory Card selected | 220,000,000 | None | 2,430 | `d773bab9beac3ef8` | `63a7877ffdcf860a` |
+| Main Menu, CD Player selected | 232,000,000 | Down | 2,640 | `7e05d3281e5578b7` | `c7a91fcd8d4a8661` |
+| Memory Card screen with both slots empty | 385,000,000 | Cross | 5,284 | `c6aaf924ae7b1852` | `6d4c9c64ed6e9e4d` |
+
+For the input checkpoints, press at tick 220,000,000 and release at tick
+223,000,000. Run the Windows Release test executable with an external BIOS
+path and a private PPM output path. Omit the three pulse arguments for the
+no-input checkpoint. The mask is hexadecimal (`40` for Down, `4000` for Cross).
+
+```powershell
+& $runner --bios $firmware 385000000 $capture 220000000 223000000 4000
+```
+
+The renderer executes complete packets in order and snapshots visible VRAM.
+Cycle-level GPU FIFO and raster timing, GTE execution latency, and exact
+interlaced presentation remain outside the verified model. The empty drive
+and SPU register and RAM interfaces support BIOS initialization. Disc
+streaming, audio synthesis, memory card persistence and SDL/Vulkan
+presentation have their own later acceptance gates.
 
 ## PS1-3 · Disc boot and movie decoding
 
@@ -89,9 +128,8 @@ first enters acceptance in PS1-2. [PS1 CPU](https://psx-spx.consoledev.net/dev/p
   and interrupts. Verify MDEC output from authored inputs.
 - [ ] Cold boot each target CHD through a region-matched retail BIOS to a
   recorded title or menu checkpoint with the expected picture. Verify BIOS
-  and disc identity first. The current inventory has Europe-labeled BIOS images
-  and North America-labeled discs. Obtain a matching North American retail dump
-  for these acceptance runs. Audio and sustained gameplay close in later gates.
+  and disc identity first. The verified North American SCPH-7001 v4.1 dump is
+  available for these runs. Audio and sustained gameplay close in later gates.
   [CHD reader candidate](https://github.com/rtissera/libchdr)
 
 ## PS1-4 · Stereo, analog controls and memory cards

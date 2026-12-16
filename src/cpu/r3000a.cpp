@@ -11,6 +11,8 @@ constexpr std::uint32_t irq_input = 1u << 10;
 constexpr std::uint32_t software_irq_mask = 3u << 8;
 constexpr std::uint32_t status_writable = 0xf04fff3fu;
 constexpr std::uint32_t cache_isolation = 1u << 16;
+constexpr std::uint32_t instruction_cache_enable = 1u << 11;
+constexpr std::uint32_t cache_tag_test = 1u << 2;
 constexpr unsigned interrupt = 0;
 constexpr unsigned address_error_load = 4;
 constexpr unsigned address_error_store = 5;
@@ -34,6 +36,9 @@ void R3000a::reset() {
     branch_taken_ = false;
     pending_load_ = {};
     cop0_debug_ = {};
+    gte_.reset();
+    instruction_cache_ = {};
+    cache_control_ = 0;
 }
 
 void R3000a::set_irq(bool asserted) {
@@ -97,6 +102,52 @@ void R3000a::write_cop0(unsigned index, std::uint32_t value) {
     }
 }
 
+std::uint32_t R3000a::fetch_instruction(std::uint32_t address) {
+    const bool cached_segment = address < 0x20000000u || (address >= 0x80000000u && address < 0xa0000000u);
+    if (!cached_segment || !(cache_control_ & instruction_cache_enable))
+        return bus_.fetch_word(address);
+    auto& line = instruction_cache_[(address >> 4) & 255];
+    const auto tag = address & 0x1ffff000u;
+    const auto word = (address >> 2) & 3;
+    if (tag == line.tag && (line.valid & (1u << word))) return line.words[word];
+
+    const auto words = word == 0 && !(cache_control_ & 0x100u) ? 2u : 4u;
+    CacheLine refill = tag == line.tag ? line : CacheLine{};
+    refill.tag = tag;
+    for (unsigned index = word; index < words; ++index) {
+        refill.words[index] = bus_.fetch_word((address & ~15u) | (index * 4));
+        refill.valid |= 1u << index;
+    }
+    line = refill;
+    return line.words[word];
+}
+
+std::uint32_t R3000a::read_data(std::uint32_t address, unsigned lanes) {
+    if (!(state_.status & cache_isolation)) return bus_.read_word(address, lanes);
+    const auto& line = instruction_cache_[(address >> 4) & 255];
+    const auto word = line.words[(address >> 2) & 3];
+    if (cache_control_ & cache_tag_test) {
+        const auto match = line.tag == (address & 0x1ffff000u) ? 16u : 0u;
+        return (word & ~31u) | match | line.valid;
+    }
+    return word;
+}
+
+void R3000a::write_data(std::uint32_t address, std::uint32_t value, unsigned lanes, std::uint32_t isolated_value) {
+    if (!(state_.status & cache_isolation)) {
+        bus_.write_word(address, value, lanes);
+        return;
+    }
+    if (!(cache_control_ & instruction_cache_enable)) return;
+    auto& line = instruction_cache_[(address >> 4) & 255];
+    if (cache_control_ & cache_tag_test) {
+        line.tag = address & 0x1ffff000u;
+        line.valid = isolated_value & 15;
+    } else {
+        line.words[(address >> 2) & 3] = isolated_value;
+    }
+}
+
 bool R3000a::step() {
     if ((state_.status & 1u) && (state_.cause & state_.status & 0xff00u)) {
         exception(interrupt);
@@ -110,7 +161,7 @@ bool R3000a::step() {
 
     std::uint32_t instruction;
     try {
-        instruction = bus_.fetch_word(state_.pc);
+        instruction = fetch_instruction(state_.pc);
     } catch (const R3000aBusError&) {
         exception(6);
         return true;
@@ -277,9 +328,40 @@ bool R3000a::execute(std::uint32_t instruction) {
         break;
     case 0x30: case 0x38: // LWC0, SWC0
         return trap(coprocessor_unusable);
-    case 0x11: case 0x12: case 0x13:
-    case 0x31: case 0x32: case 0x33:
-    case 0x39: case 0x3a: case 0x3b: {
+    case 0x12: // COP2
+        if (!(state_.status & (1u << 30))) return trap(coprocessor_unusable, 2);
+        if (rs & 16) {
+            if (!gte_.execute(instruction)) return false;
+        } else {
+            switch (rs) {
+            case 0: load = {rt, gte_.read_data(rd)}; break;
+            case 2: load = {rt, gte_.read_control(rd)}; break;
+            case 4: gte_.write_data(rd, target); break;
+            case 6: gte_.write_control(rd, target); break;
+            case 8:
+                if (rt > 1 || delay_slot_) return false;
+                set_branch(rt == 0);
+                break;
+            default: return trap(reserved_instruction);
+            }
+        }
+        break;
+    case 0x32: case 0x3a: { // LWC2, SWC2
+        if (!(state_.status & (1u << 30))) return trap(coprocessor_unusable, 2);
+        const bool store = opcode == 0x3a;
+        if ((address & 3) || (user_mode && (address >> 31))) {
+            address_error(address, store);
+            return true;
+        }
+        if (store) {
+            const auto value = gte_.read_data(rt);
+            write_data(address, value, 15, value);
+        } else {
+            gte_.write_data(rt, read_data(address));
+        }
+        break;
+    }
+    case 0x11: case 0x13: case 0x31: case 0x33: case 0x39: case 0x3b: {
         const auto coprocessor = opcode & 3u;
         if (!(state_.status & (1u << (28 + coprocessor))))
             return trap(coprocessor_unusable, coprocessor);
@@ -291,9 +373,8 @@ bool R3000a::execute(std::uint32_t instruction) {
             address_error(address);
             return true;
         }
-        if (state_.status & cache_isolation) return false;
         const auto byte = address & 3u;
-        auto value = bus_.read_word(address & ~3u, ((1u << width) - 1) << byte) >> (byte * 8);
+        auto value = read_data(address & ~3u, ((1u << width) - 1) << byte) >> (byte * 8);
         if (width == 1) {
             value &= 0xffu;
             if (opcode == 0x20) value = static_cast<std::uint32_t>(static_cast<std::int8_t>(value));
@@ -310,16 +391,15 @@ bool R3000a::execute(std::uint32_t instruction) {
             address_error(address);
             return true;
         }
-        if (state_.status & cache_isolation) return false;
         // The merge reads a pending load to the same register directly.
         const auto merge = pending_load_.target == rt ? pending_load_.value : target;
         const auto shift = (address & 3u) * 8;
         if (opcode == 0x22) {
             const auto left_shift = 24 - shift;
-            const auto word = bus_.read_word(address & ~3u, 15u >> (left_shift / 8));
+            const auto word = read_data(address & ~3u, 15u >> (left_shift / 8));
             load = {rt, (merge & ~(0xffffffffu << left_shift)) | (word << left_shift)};
         } else {
-            const auto word = bus_.read_word(address & ~3u, (15u << (shift / 8)) & 15u);
+            const auto word = read_data(address & ~3u, (15u << (shift / 8)) & 15u);
             load = {rt, (merge & ~(0xffffffffu >> shift)) | (word >> shift)};
         }
         break;
@@ -331,8 +411,7 @@ bool R3000a::execute(std::uint32_t instruction) {
             return true;
         }
         const auto byte = address & 3u;
-        if (state_.status & cache_isolation) return false;
-        bus_.write_word(address & ~3u, target << (byte * 8), ((1u << width) - 1) << byte);
+        write_data(address & ~3u, target << (byte * 8), ((1u << width) - 1) << byte, target);
         break;
     }
     case 0x2a: case 0x2e: { // SWL, SWR
@@ -340,12 +419,11 @@ bool R3000a::execute(std::uint32_t instruction) {
             address_error(address, true);
             return true;
         }
-        if (state_.status & cache_isolation) return false;
         const auto byte = address & 3u;
         if (opcode == 0x2a)
-            bus_.write_word(address & ~3u, target >> ((3 - byte) * 8), 15u >> (3 - byte));
+            write_data(address & ~3u, target >> ((3 - byte) * 8), 15u >> (3 - byte), target);
         else
-            bus_.write_word(address & ~3u, target << (byte * 8), (15u << byte) & 15u);
+            write_data(address & ~3u, target << (byte * 8), (15u << byte) & 15u, target);
         break;
     }
     default:

@@ -2,6 +2,9 @@
 #include <rse/systems/ps1/machine.hpp>
 
 #include <algorithm>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -25,6 +28,7 @@ constexpr auto sw(unsigned rt, unsigned rs, unsigned offset) { return imm(43, rs
 constexpr auto mfc0(unsigned rt, unsigned rd) { return imm(16, 0, rt, rd << 11); }
 constexpr auto mtc0(unsigned rt, unsigned rd) { return imm(16, 4, rt, rd << 11); }
 constexpr auto jr(unsigned rs) { return (rs << 21) | 8u; }
+constexpr auto jalr(unsigned rs) { return (rs << 21) | (31u << 11) | 9u; }
 constexpr auto rfe = 0x42000010u;
 constexpr auto nop = 0u;
 
@@ -162,6 +166,64 @@ void dma_error_and_retry() {
           "reset retained armed DMA or its interrupt");
 }
 
+void gpu_dma_order() {
+    Rom rom;
+    rom.put(0, {
+        lui(8, 0xbf80), addiu(9, 0, 0x100),
+        lui(1, 0x03ff), ori(1, 1, 0xffff), sw(1, 9, 0),
+        lui(1, 0x0200), ori(1, 1, 0x00ff), sw(1, 9, 4), sw(0, 9, 8),
+        lui(1, 1), ori(1, 1, 16), sw(1, 9, 12),
+        lui(1, 0x0400), ori(1, 1, 2), sw(1, 8, 0x1814),
+        lui(1, 0x0765), ori(1, 1, 0x4b21), sw(1, 8, 0x10f0), sw(9, 8, 0x10a0),
+        lui(1, 0x0100), ori(1, 1, 0x0401), sw(1, 8, 0x10a8),
+        lw(2, 8, 0x10a0), lw(3, 8, 0x10a8),
+        lui(1, 0x0400), ori(1, 1, 3), sw(1, 8, 0x1814),
+        lui(1, 0xc000), sw(1, 8, 0x1810), sw(0, 8, 0x1810),
+        lui(1, 1), ori(1, 1, 2), sw(1, 8, 0x1810),
+        addiu(9, 9, 32), sw(9, 8, 0x10a0),
+        lui(1, 1), ori(1, 1, 1), sw(1, 8, 0x10a4),
+        lui(1, 0x0100), ori(1, 1, 0x0200), sw(1, 8, 0x10a8),
+        lw(4, 8, 0x10a4), nop,
+    });
+    Machine whole(rom.bytes);
+    Machine split(rom.bytes);
+    split.advance_to(25);
+    check(split.gpu().vram()[0] == 0 && split.cpu_state().pc == 0xbfc00058,
+          "linked-list GPU packet executed before its final word");
+    split.advance_to(26);
+    check(split.gpu().vram()[15] == 31 && split.gpu().vram()[16] == 0,
+          "linked-list GPU fill omitted or exceeded packet bounds");
+    split.advance_to(49);
+    whole.advance_to(49);
+    same_state(whole, split);
+    check(std::ranges::equal(whole.gpu().vram(), split.gpu().vram()), "GPU DMA depends on step size");
+    check(whole.cpu_state().gpr[2] == 0x00ffffff && whole.cpu_state().gpr[3] == 0x401,
+          "GPU linked-list completion registers incorrect");
+    check(word(whole.ram(), 0x120) == 0x001f001f && whole.cpu_state().gpr[4] == 1,
+          "GPU readback DMA data or block count incorrect");
+}
+
+void instruction_cache_invalidation() {
+    Rom rom;
+    rom.put(0, {
+        lui(10, 0xfffe), lui(11, 0x8000), ori(11, 11, 0x100),
+        lui(1, 0x2402), ori(1, 1, 1), sw(1, 0, 0x100),
+        lui(1, 0x03e0), ori(1, 1, 8), sw(1, 0, 0x104),
+        addiu(1, 0, 0x900), sw(1, 10, 0x130),
+        jalr(11), nop, addiu(3, 2, 0),
+        lui(1, 0x2402), ori(1, 1, 2), sw(1, 0, 0x100),
+        jalr(11), nop, addiu(4, 2, 0),
+        addiu(1, 0, 0x904), sw(1, 10, 0x130),
+        lui(1, 1), mtc0(1, 12), sw(0, 0, 0x100), mtc0(0, 12),
+        jalr(11), nop, addiu(5, 2, 0),
+    });
+    Machine machine(rom.bytes);
+    machine.advance_to(38);
+    check(machine.cpu_state().gpr[3] == 1 && machine.cpu_state().gpr[4] == 1
+          && machine.cpu_state().gpr[5] == 2, "cache ignored stale instructions or tag invalidation");
+    check(word(machine.ram(), 0x100) == 0x24020002, "isolated tag write touched main RAM");
+}
+
 void unaligned_store_and_timer_flags() {
     Rom rom;
     rom.put(0, {
@@ -180,7 +242,7 @@ void unaligned_store_and_timer_flags() {
 
 void unsupported_operation_is_bounded() {
     Rom rom;
-    rom.put(0, {lui(1, 0x4040), mtc0(1, 12), 0x4a000001}); // Enable COP2 then execute RTPS.
+    rom.put(0, {lui(1, 0x4040), mtc0(1, 12), 0x4a000000}); // Reserved GTE command.
     Machine machine(rom.bytes);
     machine.advance_to(100);
     check(machine.faulted() && machine.tick() == 2 && machine.cpu_state().pc == 0xbfc00008,
@@ -190,14 +252,112 @@ void unsupported_operation_is_bounded() {
     machine.reset();
     check(!machine.faulted() && machine.tick() == 0, "reset did not clear machine fault");
 }
+
+struct PadPulse {
+    rse::Tick press{}, release{};
+    std::uint16_t buttons{};
+};
+
+rse::Tick parse_number(std::string_view value, int base = 10) {
+    rse::Tick number{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number, base);
+    if (error != std::errc{} || end != value.data() + value.size())
+        throw std::invalid_argument("invalid BIOS diagnostic argument");
+    return number;
 }
 
-int main() {
+int probe_bios(const std::filesystem::path& path, rse::Tick limit,
+               const std::filesystem::path& capture, std::span<const PadPulse> inputs) {
+    if (!limit) throw std::invalid_argument("invalid BIOS tick budget");
+    rse::Tick prior_release = 0;
+    for (const auto& pulse : inputs) {
+        if (!pulse.buttons || pulse.press < prior_release || pulse.press >= pulse.release || pulse.release >= limit)
+            throw std::invalid_argument("invalid or overlapping pad interval");
+        prior_release = pulse.release;
+    }
+    std::ifstream file(path, std::ios::binary);
+    std::vector<std::uint8_t> firmware(Machine::rom_size);
+    if (!file.read(reinterpret_cast<char*>(firmware.data()), firmware.size()) || file.peek() != EOF)
+        throw std::runtime_error("expected a 512 KiB BIOS file");
+    Machine machine(firmware);
+    std::uint64_t irq_digest = 0xcbf29ce484222325;
+    unsigned irq_transitions = 0;
+    for (rse::Tick i = 0; i < limit && !machine.faulted(); ++i) {
+        if (!inputs.empty() && i == inputs.front().release) {
+            machine.set_pad_buttons(0);
+            inputs = inputs.subspan(1);
+        }
+        if (!inputs.empty() && i == inputs.front().press) machine.set_pad_buttons(inputs.front().buttons);
+        const auto previous_epc = machine.cpu_state().epc;
+        const auto prior_irq = machine.interrupt_status();
+        machine.advance_to(i + 1);
+        const auto new_irq = machine.interrupt_status();
+        if (new_irq != prior_irq) {
+            irq_digest = (irq_digest ^ machine.tick()) * 0x100000001b3;
+            irq_digest = (irq_digest ^ new_irq) * 0x100000001b3;
+            ++irq_transitions;
+        }
+        const auto& cpu = machine.cpu_state();
+        const auto code = (cpu.cause >> 2) & 31;
+        if (cpu.epc != previous_epc && code != 0 && code != 8) {
+            std::cout << "exception tick=" << machine.tick() << std::hex << " code=" << code
+                      << " epc=" << cpu.epc << " badv=" << cpu.bad_vaddr << '\n';
+            const auto address = cpu.epc + ((cpu.cause >> 31) ? 4 : 0);
+            if (address >= 0xbfc00000 && address < 0xbfc80000)
+                std::cout << "instruction=" << word(firmware, address - 0xbfc00000) << '\n';
+            else if ((address & 0x1fffffffu) < Machine::ram_size)
+                std::cout << "instruction=" << word(machine.ram(), address & 0x1fffffffu) << '\n';
+            for (unsigned reg = 0; reg < 32; ++reg)
+                std::cout << "r" << reg << '=' << cpu.gpr[reg] << ' ';
+            std::cout << '\n';
+            return 1;
+        }
+    }
+    const auto& cpu = machine.cpu_state();
+    auto frame = machine.gpu().scanout();
+    std::uint64_t frame_digest = 0xcbf29ce484222325;
+    for (auto byte : frame.rgb) frame_digest = (frame_digest ^ byte) * 0x100000001b3;
+    std::cout << "tick=" << machine.tick() << " frames=" << machine.gpu().frames()
+              << " scanout=" << frame.width << 'x' << frame.height << " irq-transitions=" << irq_transitions
+              << " pc=" << std::hex << cpu.pc << " status=" << cpu.status << " gpustat=" << machine.gpu().status()
+              << " irq-digest=" << irq_digest << " rgb-digest=" << frame_digest << '\n';
+    if (machine.faulted()) {
+        if (cpu.pc >= 0xbfc00000 && cpu.pc < 0xbfc80000)
+            std::cout << "unhandled instruction=" << word(firmware, cpu.pc - 0xbfc00000) << '\n';
+        return 1;
+    }
+    if (!capture.empty()) {
+        if (frame.rgb.empty()) throw std::runtime_error("BIOS display is disabled or has an empty visible range");
+        std::ofstream output(capture, std::ios::binary);
+        output << "P6\n" << frame.width << ' ' << frame.height << "\n255\n";
+        output.write(reinterpret_cast<const char*>(frame.rgb.data()), static_cast<std::streamsize>(frame.rgb.size()));
+        output.close();
+        if (!output) throw std::runtime_error("could not write BIOS frame capture");
+    }
+    return 0;
+}
+}
+
+int main(int argc, char** argv) {
     try {
+        if ((argc == 4 || (argc >= 5 && (argc - 5) % 3 == 0)) && std::string_view(argv[1]) == "--bios") {
+            std::vector<PadPulse> inputs;
+            for (int index = 5; index + 2 < argc; index += 3) {
+                const auto mask = parse_number(argv[index + 2], 16);
+                if (mask > 0xffff) throw std::invalid_argument("pad mask exceeds 16 bits");
+                inputs.push_back({parse_number(argv[index]), parse_number(argv[index + 1]),
+                                  static_cast<std::uint16_t>(mask)});
+            }
+            return probe_bios(argv[2], parse_number(argv[3]), argc >= 5 ? argv[4] : "", inputs);
+        }
+        if (argc != 1)
+            throw std::invalid_argument("usage: rse-ps1-machine-tests [--bios PATH TICKS [PPM [PRESS RELEASE HEX-MASK]...]]");
         memory_map();
         timer_interrupt();
         ordering_table();
         dma_error_and_retry();
+        gpu_dma_order();
+        instruction_cache_invalidation();
         unaligned_store_and_timer_flags();
         unsupported_operation_is_bounded();
     } catch (const std::exception& error) {
