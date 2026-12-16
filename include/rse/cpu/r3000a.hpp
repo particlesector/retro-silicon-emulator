@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <rse/chips/ps1_gte.hpp>
+
 #include <array>
 #include <cstdint>
 
@@ -39,9 +41,12 @@ public:
     void reset();
     // The PS1 interrupt controller drives hardware interrupt input IP2.
     void set_irq(bool asserted);
+    void set_cache_control(std::uint32_t value) { cache_control_ = value & ~0x440u; }
+    [[nodiscard]] std::uint32_t cache_control() const { return cache_control_; }
     // Returns false for an unimplemented instruction without advancing the CPU.
     bool step();
     [[nodiscard]] const R3000aState& state() const { return state_; }
+    [[nodiscard]] const chips::Ps1Gte& gte() const { return gte_; }
 
 private:
     struct RegisterWrite {
@@ -55,6 +60,9 @@ private:
     void write(RegisterWrite result);
     std::uint32_t read_cop0(unsigned index) const;
     void write_cop0(unsigned index, std::uint32_t value);
+    std::uint32_t fetch_instruction(std::uint32_t address);
+    std::uint32_t read_data(std::uint32_t address, unsigned lanes = 15);
+    void write_data(std::uint32_t address, std::uint32_t value, unsigned lanes, std::uint32_t isolated_value);
 
     R3000aBus& bus_;
     R3000aState state_{};
@@ -63,6 +71,14 @@ private:
     bool branch_taken_{};
     RegisterWrite pending_load_{};
     std::array<std::uint32_t, 16> cop0_debug_{};
+    chips::Ps1Gte gte_;
+    struct CacheLine {
+        std::array<std::uint32_t, 4> words{};
+        std::uint32_t tag{};
+        unsigned valid{};
+    };
+    std::array<CacheLine, 256> instruction_cache_{};
+    std::uint32_t cache_control_{};
 };
 
 } // namespace rse::cpu

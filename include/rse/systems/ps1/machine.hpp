@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <rse/audio/ps1_spu_port.hpp>
 #include <rse/core/component.hpp>
 #include <rse/cpu/r3000a.hpp>
+#include <rse/devices/ps1_sio0.hpp>
+#include <rse/devices/ps1_cdrom.hpp>
+#include <rse/video/ps1_gpu.hpp>
 
 #include <array>
 #include <span>
@@ -10,7 +14,7 @@
 
 namespace rse::ps1 {
 
-// Headless PS1 board with instruction-boundary CPU scheduling and OTC DMA.
+// Headless PS1 board with instruction-boundary CPU and DMA scheduling.
 class Machine final : private cpu::R3000aBus {
 public:
     static constexpr std::size_t rom_size = 512 * 1024;
@@ -27,9 +31,13 @@ public:
     void advance_to(Tick target);
     [[nodiscard]] Tick tick() const { return tick_; }
     [[nodiscard]] bool faulted() const { return faulted_; }
+    [[nodiscard]] std::uint32_t interrupt_status() const { return interrupt_status_; }
     [[nodiscard]] const cpu::R3000aState& cpu_state() const { return cpu_.state(); }
     [[nodiscard]] std::span<const std::uint8_t> ram() const { return ram_; }
     [[nodiscard]] std::span<const std::uint8_t> scratchpad() const { return scratchpad_; }
+    [[nodiscard]] const video::Ps1Gpu& gpu() const { return gpu_; }
+    // Input changes take effect at the current machine tick.
+    void set_pad_buttons(std::uint16_t pressed) { sio0_.set_buttons(pressed); }
 
 private:
     struct Timer {
@@ -39,6 +47,7 @@ private:
         unsigned hold{};
         bool reset_at_next_clock{};
         bool fired{};
+        bool released{};
         bool clock();
         std::uint32_t read(unsigned offset, unsigned lanes);
         void write(unsigned offset, std::uint32_t value, std::uint32_t mask);
@@ -54,8 +63,12 @@ private:
     std::uint32_t read_word(std::uint32_t address, unsigned lanes) override;
     void write_word(std::uint32_t address, std::uint32_t value, unsigned lanes) override;
     bool clock_otc();
+    bool clock_gpu_dma();
+    bool clock_spu_dma();
+    bool clock_dma();
+    void finish_dma(unsigned channel, bool bus_error);
     void update_dma_irq();
-    void clock_timers();
+    void clock_timers(const video::Ps1Gpu::Signals& signals);
 
     std::vector<std::uint8_t> rom_;
     std::vector<std::uint8_t> ram_;
@@ -66,11 +79,29 @@ private:
     std::uint32_t dma_interrupt_{};
     std::uint32_t otc_address_{};
     unsigned otc_remaining_{};
+    struct GpuDma {
+        std::uint32_t address{}, next{};
+        unsigned words{}, blocks{};
+        bool active{};
+    } gpu_dma_;
+    struct SpuDma {
+        std::uint32_t address{};
+        unsigned words{}, blocks{}, wait{};
+    } spu_dma_;
     std::uint32_t interrupt_status_{};
     std::uint32_t interrupt_mask_{};
-    std::uint32_t cache_control_{};
+    std::array<std::uint32_t, 9> memory_control_{};
+    std::uint32_t ram_control_{};
     Tick tick_{};
     bool faulted_{};
+    video::Ps1Gpu gpu_;
+    bool gpu_irq_{};
+    devices::Ps1Sio0 sio0_;
+    bool sio0_irq_{};
+    devices::Ps1EmptyCdrom cdrom_;
+    bool cd_irq_{};
+    audio::Ps1SpuPort spu_;
+    bool spu_irq_{};
     cpu::R3000a cpu_;
 };
 
