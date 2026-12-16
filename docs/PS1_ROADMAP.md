@@ -32,9 +32,9 @@ Profile representative scenes before deciding whether to build a recompiler.
 
 ## PS1-1 · CPU and headless machine
 
-- [ ] Pass MIPS instruction and exception tests covering load and branch delay
+- [x] Pass MIPS instruction and exception tests covering load and branch delay
   slots, unaligned access, COP0 and interrupt delivery.
-- [ ] Run an authored program on the PS1 memory map. Verify reset entry,
+- [x] Run an authored program on the PS1 memory map. Verify reset entry,
   RAM and scratchpad access, timer interrupts, and DMA completion and ordering
   against expected traces. Match the traces under different step sizes.
 
@@ -51,6 +51,27 @@ headless machine. The reset fixture uses a project-authored ROM image.
 | Bus and reset | The first fetch is at `0xBFC00000`. The reset program stores distinct markers in main RAM and scratchpad, then reads the RAM marker back through a second mapped address. |
 | Timer interrupt | A configured timer reaches its target while masked, then the pending event is delivered when the interrupt masks permit it. The fixture acknowledges the source and returns to the interrupted program. |
 | DMA ordering | Ordering-table clear writes descending RAM links ending in `0x00FFFFFF`. Verify write order, channel completion and interrupt delivery with a single tick budget and with the same budget split across calls. |
+
+The headless entry point is `rse::ps1::Machine`. It takes a 512 KiB reset ROM
+image and exposes bounded stepping, CPU state, RAM and scratchpad. The authored
+ROM fixtures run without user media and are exercised by `r3000a-pipeline` and
+`ps1-headless-machine` in CTest.
+
+Windows x64 headless Debug and Release each passed 35/35 tests with MSVC
+19.44.35228 and Windows SDK 10.0.26100.0, including the NES and GBA regressions.
+Both PS1 fixtures also passed a Release build with `/W4 /WX`. The machine fixtures
+verified timer acknowledgement and exception return, DMA delivery to COP0,
+ordered OTC writes, and DMA error handling, retry and reset.
+
+PS1-1 clocks one CPU step or OTC word per board tick, with the system-clock timers
+advancing during DMA. The tests establish ordering at those boundaries.
+CPU wait states, cache behavior, debug breakpoints and overlapping CPU/DMA
+access remain outside this timing model. GPU-derived timer inputs and DMA
+channels for external devices depend on those device models. Retail BIOS boot
+first enters acceptance in PS1-2. [PS1 CPU](https://psx-spx.consoledev.net/dev/ps1/cpu/cpuspecifications/) ·
+[Memory map](https://psx-spx.consoledev.net/memorymap/) ·
+[Timers](https://psx-spx.consoledev.net/timers/) ·
+[DMA](https://psx-spx.consoledev.net/dmachannels/)
 
 ## PS1-2 · Native GPU, BIOS and digital pad
 
