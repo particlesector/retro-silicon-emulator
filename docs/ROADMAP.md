@@ -1,6 +1,6 @@
 # Development roadmap
 
-The NTSC NES and AI-enabled MVPs are complete. The Game Boy Advance single-player target is verified through the Boulder Badge in LeafGreen on Windows and Linux (M21–M26). The next GBA target is a persistent FireRed–LeafGreen trade between two players on a LAN (M27–M30). [GBA implementation and acceptance milestones](GBA_ROADMAP.md)
+The NTSC NES and AI-enabled MVPs are complete. GBA Level 1 verified the LeafGreen Boulder Badge and save reload on Windows and Linux (M21–M26). GBA Level 2 LAN trading (M27–M30) is on hold. PlayStation is the next system, with Windows gameplay acceptance first and Linux validation deferred. [GBA milestones](GBA_ROADMAP.md) · [PlayStation milestones](PS1_ROADMAP.md)
 
 | Completed | Delivered | Evidence |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ The M20 revision preserves all original chip notes, milestone checklists, test r
 ## How milestones close
 
 - Specify fixtures, expected results and observation boundaries before changing behavior. Keep frozen NES ROM bytes and reference captures versioned. Investigate divergences before updating expectations.
-- Configure, build and run affected CTest suites in Debug and Release. Test headless operation independently of SDL3/Vulkan. Exercise packaged Windows/Linux playback when frontend behavior changes.
+- Configure, build and run affected CTest suites in Debug and Release. Test headless operation independently of SDL3/Vulkan. Exercise packaged playback on the platforms specified by the milestone when frontend behavior changes.
 - Record evidence with the build, platform, procedure and limits. Distinguish automated results from owner-reported gameplay and hardware observations.
 
 Apple IIe chip reuse, broader NES mapper support, a visual workbench and FPGA comparison remain longer-term directions. [Project vision](VISION.md)
