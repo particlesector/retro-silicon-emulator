@@ -7,6 +7,7 @@
 #include <rse/devices/ps1_sio0.hpp>
 #include <rse/devices/ps1_cdrom.hpp>
 #include <rse/video/ps1_gpu.hpp>
+#include <rse/video/ps1_mdec.hpp>
 
 #include <array>
 #include <span>
@@ -21,7 +22,7 @@ public:
     static constexpr std::size_t ram_size = 2 * 1024 * 1024;
 
     // Reset ROM is copied and must contain exactly rom_size bytes.
-    explicit Machine(std::span<const std::uint8_t> rom);
+    explicit Machine(std::span<const std::uint8_t> rom, media::Ps1Disc* disc = nullptr);
     Machine(const Machine&) = delete;
     Machine& operator=(const Machine&) = delete;
 
@@ -36,6 +37,7 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> ram() const { return ram_; }
     [[nodiscard]] std::span<const std::uint8_t> scratchpad() const { return scratchpad_; }
     [[nodiscard]] const video::Ps1Gpu& gpu() const { return gpu_; }
+    [[nodiscard]] unsigned sectors_read() const { return cdrom_.sectors_read(); }
     // Input changes take effect at the current machine tick.
     void set_pad_buttons(std::uint16_t pressed) { sio0_.set_buttons(pressed); }
 
@@ -64,7 +66,7 @@ private:
     void write_word(std::uint32_t address, std::uint32_t value, unsigned lanes) override;
     bool clock_otc();
     bool clock_gpu_dma();
-    bool clock_spu_dma();
+    bool clock_device_dma(unsigned index);
     bool clock_dma();
     void finish_dma(unsigned channel, bool bus_error);
     void update_dma_irq();
@@ -84,10 +86,11 @@ private:
         unsigned words{}, blocks{};
         bool active{};
     } gpu_dma_;
-    struct SpuDma {
+    struct DeviceDma {
         std::uint32_t address{};
         unsigned words{}, blocks{}, wait{};
-    } spu_dma_;
+    };
+    std::array<DeviceDma, 5> device_dma_{};
     std::uint32_t interrupt_status_{};
     std::uint32_t interrupt_mask_{};
     std::array<std::uint32_t, 9> memory_control_{};
@@ -98,7 +101,8 @@ private:
     bool gpu_irq_{};
     devices::Ps1Sio0 sio0_;
     bool sio0_irq_{};
-    devices::Ps1EmptyCdrom cdrom_;
+    devices::Ps1Cdrom cdrom_;
+    video::Ps1Mdec mdec_;
     bool cd_irq_{};
     audio::Ps1SpuPort spu_;
     bool spu_irq_{};

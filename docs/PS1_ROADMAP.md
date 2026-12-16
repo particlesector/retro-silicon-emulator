@@ -123,14 +123,69 @@ presentation have their own later acceptance gates.
 
 ## PS1-3 · Disc boot and movie decoding
 
-- [ ] Read a synthetic disc fixture through the disc interface and exercise CHD
+- [x] Read a synthetic disc fixture through the disc interface and exercise CHD
   track and sector handling, CD-ROM command responses, seek/read timing, DMA
   and interrupts. Verify MDEC output from authored inputs.
-- [ ] Cold boot each target CHD through a region-matched retail BIOS to a
+- [x] Cold boot each target CHD through a region-matched retail BIOS to a
   recorded title or menu checkpoint with the expected picture. Verify BIOS
   and disc identity first. The verified North American SCPH-7001 v4.1 dump is
   available for these runs. Audio and sustained gameplay close in later gates.
-  [CHD reader candidate](https://github.com/rtissera/libchdr)
+
+For direct CHD support, configure Windows with `-DRSE_BUILD_PS1_CHD=ON` and
+build the Release target `rse-ps1`. This optional build fetches the pinned
+libchdr source, or can use a checkout of that revision through
+`FETCHCONTENT_SOURCE_DIR_LIBCHDR`. The runner reports the disc region, track
+indices, and boot executable from the disc's `SYSTEM.CNF`. Firmware and game
+media are supplied as external paths.
+[libchdr](https://github.com/rtissera/libchdr/tree/72db197125ab29f1ef3bec4066884ec0e10851c8)
+
+```powershell
+& $runner --inspect $chd
+& $runner --bios $firmware --disc $chd --ticks 1750000000 --capture 1750000000 $capture --trace
+```
+
+The authored CHD fixture covers padded tracks, a stored pregap, a virtual
+postgap, and leadout. Its reset ROM checks the CD read interrupt, DMA3 byte
+order, and DMA completion. Separate fixtures check CD seek and sequential
+sector timing, MDEC monochrome and RGB24 reference outputs, and DMA0/DMA1
+through the board. [CD drive reference](https://psx-spx.consoledev.net/cdromdrive/) ·
+[MDEC reference](https://psx-spx.consoledev.net/macroblockdecodermdec/)
+
+Clean Windows x64 headless Debug and Release builds with CHD support enabled
+each passed 37/37 CTest tests with MSVC 19.44.35228 and Windows SDK
+10.0.26100.0. The build with CHD support disabled passed 36/36 in Release.
+All four PS1 fixtures passed a Release build with `/W4 /WX`. The PS1-2
+no-disc Memory Card capture and interrupt digest still match.
+
+The North American region stamp and boot executable were verified from each
+CHD. Each run used the SCPH-7001 v4.1 BIOS recorded in PS1-2. The Windows
+Release runs reproduced the intro and title captures byte for byte on two
+independent cold boots.
+
+| Disc | Boot ID | Inspected intro checkpoint | Title checkpoint | Title RGB digest |
+| --- | --- | --- | --- | --- |
+| Spyro the Dragon | SCUS-94228 | Insomniac sequence at tick 900,000,000 | Press Start at tick 1,750,000,000 | `22f037cd30d31f0b` |
+| Oddworld: Abe's Oddysee (Rev 2) | SLUS-00190 | Oddworld Inhabitants movie at tick 900,000,000 | Abe's Oddysee title artwork at tick 1,750,000,000 | `8bb34a174fdf05bb` |
+| Resident Evil: Director's Cut | SLUS-00551 | Hallway movie at tick 700,000,000 | Press Any Button at tick 1,150,000,000 | `758f86dd9bc2e21b` |
+
+Oddworld also reproduced its GameSpeak / Begin / Load / Options menu at tick
+1,940,000,000 with RGB digest `813cfb0f0390c6c3`. Use
+`--pulse 1820000000 1830000000 8` to press Start before this capture.
+
+The SHA-256 values identify the exact CHD containers used in the runs.
+
+| Boot ID | CHD SHA-256 |
+| --- | --- |
+| SCUS-94228 | `8fe0a6e735ee399a8251f2173cf61c6e20fa565611b934fa3d90788beab9d6cb` |
+| SLUS-00190 | `bf4195572021b74383c51954c16490cc925c8ea07596675f84c992677421ec1f` |
+| SLUS-00551 | `2998367cc614db21caa3387e51213d4da5c930f106692a6caa697a8dc24e1b59` |
+
+The drive models deterministic seek delays and the 75/150 sectors-per-second
+delivery cadence. MDEC uses the supplied quantization and scale tables and
+bounded input and output buffers. Exact seek mechanics, FIFO overrun timing,
+and bit-exact MDEC color rounding remain outside the verified model. The
+retail result covers the visible boot and intro sequence. Audio synthesis,
+cutscene audio sync and sustained play have later acceptance gates.
 
 ## PS1-4 · Stereo, analog controls and memory cards
 
