@@ -1,0 +1,121 @@
+# PlayStation roadmap
+
+The first release goal is smooth native PlayStation gameplay on Windows x64 with
+accurate graphics, clean stereo and persistent memory cards. The three initial
+acceptance titles are the North American CHDs of Spyro the Dragon, Oddworld:
+Abe's Oddysee (Rev 2) and Resident Evil: Director's Cut. Enhanced rendering
+follows native gameplay. Linux validation is deferred. GBA Level 2 remains on
+hold with M27–M30 reserved for that work.
+
+Keep the CPU, geometry engine (GTE), GPU, sound processor (SPU) and other device
+models reusable. The PS1 machine owns the memory map, clocks, DMA arbitration
+and interrupt routing. Use the existing session boundary for headless stepping,
+frame capture, timed input and PCM. Keep host file access and SDL/Vulkan outside
+the chip models. Start with a CPU interpreter and native software renderer.
+Profile representative scenes before deciding whether to build a recompiler.
+[Architecture](ARCHITECTURE.md) · [PS1 hardware reference](https://psx-spx.consoledev.net/)
+
+## Windows acceptance
+
+- Configure, build and run affected CTest suites in Windows x64 Debug and
+  Release. Run a desktop-disabled build for headless gates. Exercise the
+  extracted Windows Release package for desktop gates and run existing NES and
+  GBA regressions.
+- Record the build, Windows version, CPU, GPU and driver, audio device, controller
+  and reproduction steps. Record media revisions and hashes with private test
+  results. Keep retail discs, BIOS files and personal saves outside the repo and
+  CI. Use authored fixtures and suitable published tests for automated checks.
+- Freeze the checkpoints and expected observations before each acceptance run.
+  Compare repeat runs of the same build for determinism. Use documented hardware
+  behavior and an established emulator for independent comparison. Investigate
+  discrepancies in timing, frames or audio before closing a gate.
+
+## PS1-1 · CPU and headless machine
+
+- [ ] Pass MIPS instruction and exception tests covering load and branch delay
+  slots, unaligned access, COP0 and interrupt delivery.
+- [ ] Run an authored program on the PS1 memory map. Verify reset entry,
+  RAM and scratchpad access, timer interrupts, and DMA completion and ordering
+  against expected traces. Match the traces under different step sizes.
+
+Start with small authored programs and explicit expected observations. Run the
+CPU cases on a test bus and the reset, interrupt and DMA cases through the
+headless machine. The reset fixture uses a project-authored ROM image.
+
+| Fixture | Expected observation |
+| --- | --- |
+| Load delay | Initialize a register to one value and load a different word into it. The instruction immediately after the load reads the old value, and the following instruction reads the loaded word. |
+| Taken branch | The delay-slot instruction writes its marker, the sequential instruction after the slot is skipped, and the target writes its marker. |
+| Exception in a branch delay slot | A misaligned word load records the faulting address in BadVAddr, reports a load address error, sets Cause.BD, and records the branch address in EPC. The load does not update its destination. |
+| Unaligned word load | An LWL/LWR pair loads bytes `11 22 33 44` starting at an unaligned address and produces `0x44332211` on the little-endian CPU after the load delay. |
+| Bus and reset | The first fetch is at `0xBFC00000`. The reset program stores distinct markers in main RAM and scratchpad, then reads the RAM marker back through a second mapped address. |
+| Timer interrupt | A configured timer reaches its target while masked, then the pending event is delivered when the interrupt masks permit it. The fixture acknowledges the source and returns to the interrupted program. |
+| DMA ordering | Ordering-table clear writes descending RAM links ending in `0x00FFFFFF`. Verify write order, channel completion and interrupt delivery with a single tick budget and with the same budget split across calls. |
+
+## PS1-2 · Native GPU, BIOS and digital pad
+
+- [ ] Verify GTE arithmetic and flags, GPU command and DMA ordering, VRAM
+  transfers and readback, texture lookup, blending, dithering and display
+  timing with headless fixtures and reference results.
+- [ ] Cold boot a verified external BIOS to its menu with no disc. Navigate
+  with a digital pad and reproduce the captured frames and interrupt order
+  across repeated runs. Modern display output is covered by PS1-5.
+
+## PS1-3 · Disc boot and movie decoding
+
+- [ ] Read a synthetic disc fixture through the disc interface and exercise CHD
+  track and sector handling, CD-ROM command responses, seek/read timing, DMA
+  and interrupts. Verify MDEC output from authored inputs.
+- [ ] Cold boot each target CHD through a region-matched retail BIOS to a
+  recorded title or menu checkpoint with the expected picture. Verify BIOS
+  and disc identity first. The current inventory has Europe-labeled BIOS images
+  and North America-labeled discs. Obtain a matching North American retail dump
+  for these acceptance runs. Audio and sustained gameplay close in later gates.
+  [CHD reader candidate](https://github.com/rtissera/libchdr)
+
+## PS1-4 · Stereo, analog controls and memory cards
+
+- [ ] Verify deterministic 44.1 kHz stereo PCM for SPU voices, pitch,
+  envelopes, interpolation, reverb and DMA interrupts. Exercise XA and CD-DA
+  playback and verify video/audio alignment with a timed movie fixture.
+- [ ] Verify digital and DualShock analog input through the emulated serial
+  interface. Exercise memory-card reads, writes and checksums. Reopen a card
+  written by a previous process and verify its data. Confirm a failed host
+  write preserves the last valid card.
+
+## PS1-5 · Packaged native gameplay
+
+- [ ] In Spyro, use analog movement, complete the first level and return to the
+  hub. Check textured 3D, controller response and music. In Oddworld, play from
+  the opening movie through a documented RuptureFarms checkpoint. Check 2D
+  drawing, dialogue, effects and movie sync. In Resident Evil, play from the
+  intro through the first save and reload it in a fresh process. Check the
+  backgrounds, characters, room transitions and audio. For Spyro and Oddworld,
+  also document an in-game save checkpoint and verify its reload.
+- [ ] Verify Windows Vulkan presentation across video-mode changes, including
+  correct 4:3 framing for the target routes and interlaced output with a fixture.
+  Capture native frames and PCM at named checkpoints. Listen through a real
+  audio device and check for audible dropouts, clicks and sync drift.
+- [ ] Run each route for at least 15 minutes on the recorded Windows reference
+  PC, extending play as needed. Verify full emulated speed and zero audio
+  underruns after startup during uninterrupted play. Log frame presentation
+  intervals and uncapped throughput in representative scenes. Check for
+  recurring host-induced stutter separately from each game's original cadence.
+
+## PS1-6 · Enhanced Windows presentation
+
+- [ ] Add selectable Vulkan rendering at higher internal resolution. Verify
+  that Spyro's polygons resolve additional detail in matched native and enhanced
+  captures. Compare textures, HUD, blending, VRAM readbacks and video-mode
+  changes across all three routes. Preserve the selectable native renderer.
+- [ ] Evaluate optional PGXP-style geometry and perspective correction against
+  matched Spyro motion captures. Ship the setting if it visibly reduces wobble
+  and texture warping without regressions on the target routes. Record any
+  title-specific limits and keep the feature optional.
+- [ ] Repeat the native gameplay performance, sound and memory-card gates
+  with the supported enhancement settings. Publish the tested internal
+  resolution, display resolution and hardware alongside the captures.
+  [Rendering feature reference](https://github.com/stenzek/duckstation#features)
+
+Broader region and game compatibility, save states, and Linux packaging and
+playback can be scheduled after Windows native gameplay acceptance.

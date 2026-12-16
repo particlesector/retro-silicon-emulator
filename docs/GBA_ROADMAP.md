@@ -169,7 +169,7 @@ two Vulkan readbacks and one reset in the authored six-second smoke test.
 
 ## Level 2 · Two-player LAN trading
 
-This work begins after M26. Keep serial registers, interrupts and transfer timing in the GBA model. Connect two headless machines locally first, then carry the same cable exchanges between desktop processes. The host application owns the sockets and connection UI. Each machine owns its input and flash save.
+Level 2 is on hold while PlayStation is the proposed next system. When this work resumes, keep serial registers, interrupts and transfer timing in the GBA model. Connect two headless machines locally first, then carry the same cable exchanges between desktop processes. The host application owns the sockets and connection UI. Each machine owns its input and flash save.
 
 ### M27 · Emulated two-player cable
 
