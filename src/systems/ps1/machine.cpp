@@ -25,6 +25,8 @@ constexpr std::uint32_t sio_status = 0x1f801044;
 constexpr std::uint32_t sio_mode_control = 0x1f801048;
 constexpr std::uint32_t sio_reload = 0x1f80104c;
 constexpr std::uint32_t cd_base = 0x1f801800;
+constexpr std::uint32_t mdec_command = 0x1f801820;
+constexpr std::uint32_t mdec_control = 0x1f801824;
 constexpr std::uint32_t spu_base = 0x1f801c00;
 constexpr std::uint32_t spu_end = 0x1f801e80;
 constexpr std::uint32_t dma_address_mask = 0x00ffffff;
@@ -32,7 +34,6 @@ constexpr std::uint32_t dma_busy = 1u << 24;
 constexpr std::uint32_t dma_trigger = 1u << 28;
 constexpr std::uint32_t otc_enable = 1u << 27;
 constexpr std::uint32_t gpu_dma_enable = 1u << 11;
-constexpr std::uint32_t spu_dma_enable = 1u << 19;
 constexpr std::uint32_t dma_master_enable = 1u << 23;
 constexpr std::uint32_t dma_master_flag = 1u << 31;
 constexpr std::uint32_t dma_channel_flags = 0x7f000000;
@@ -75,8 +76,8 @@ std::uint32_t merge(std::uint32_t old, std::uint32_t value, std::uint32_t mask) 
 }
 }
 
-Machine::Machine(std::span<const std::uint8_t> rom)
-    : ram_(ram_size), cpu_(*this) {
+Machine::Machine(std::span<const std::uint8_t> rom, media::Ps1Disc* disc)
+    : ram_(ram_size), cdrom_(disc), cpu_(*this) {
     if (rom.size() != rom_size) throw std::invalid_argument("PS1 reset ROM must be 512 KiB");
     rom_.assign(rom.begin(), rom.end());
     reset();
@@ -93,7 +94,7 @@ void Machine::reset() {
     otc_address_ = 0;
     otc_remaining_ = 0;
     gpu_dma_ = {};
-    spu_dma_ = {};
+    device_dma_ = {};
     interrupt_status_ = 0;
     interrupt_mask_ = 0;
     memory_control_ = {0x1f000000, 0x1f802000, 0, 0, 0, 0, 0, 0, 0};
@@ -104,7 +105,8 @@ void Machine::reset() {
     gpu_irq_ = false;
     sio0_.reset();
     sio0_irq_ = false;
-    cdrom_ = {};
+    cdrom_.reset();
+    mdec_.reset();
     cd_irq_ = false;
     spu_.reset();
     spu_irq_ = false;
@@ -129,6 +131,7 @@ void Machine::advance_to(Tick target) {
         if (sio_irq && !sio0_irq_) interrupt_status_ |= 1u << 7;
         sio0_irq_ = sio_irq;
         cdrom_.clock();
+        mdec_.clock();
         const bool cd_irq = cdrom_.irq();
         if (cd_irq && !cd_irq_) interrupt_status_ |= 1u << 2;
         cd_irq_ = cd_irq;
@@ -179,6 +182,8 @@ std::uint32_t Machine::read_word(std::uint32_t address, unsigned lanes) {
     case dma_interrupt_address: return dma_interrupt_;
     case gp0: return gpu_.read_gp0();
     case gp1: return gpu_.status();
+    case mdec_command: return mdec_.read_data();
+    case mdec_control: return mdec_.status();
     case sio_data: return sio0_.read_data();
     case sio_status: return sio0_.status();
     case sio_mode_control: return sio0_.mode() | (std::uint32_t{sio0_.control()} << 16);
@@ -261,6 +266,12 @@ void Machine::write_word(std::uint32_t address, std::uint32_t value, unsigned la
     case gp1:
         if (lanes == full_word) gpu_.write_gp1(value);
         return;
+    case mdec_command:
+        if (lanes == full_word) mdec_.write_command(value);
+        return;
+    case mdec_control:
+        if (lanes == full_word) mdec_.write_control(value);
+        return;
     case sio_data:
         if (lanes & 1) sio0_.write_data(static_cast<std::uint8_t>(value));
         return;
@@ -292,7 +303,7 @@ void Machine::write_word(std::uint32_t address, std::uint32_t value, unsigned la
             } else {
                 channel.control = merge(channel.control, value, mask & 0x71770703u);
                 if (index == 2 && !(channel.control & dma_busy)) gpu_dma_ = {};
-                if (index == 4 && !(channel.control & dma_busy)) spu_dma_ = {};
+                if (index < device_dma_.size() && !(channel.control & dma_busy)) device_dma_[index] = {};
             }
             return;
         default: throw cpu::R3000aBusError{};
@@ -333,7 +344,7 @@ bool Machine::clock_otc() {
 
 bool Machine::clock_dma() {
     unsigned ready = 0;
-    constexpr std::array<unsigned, 3> channels{6, 4, 2};
+    constexpr std::array<unsigned, 6> channels{6, 4, 3, 2, 1, 0};
     for (const auto channel : channels) {
         if ((dma_control_ & (8u << (channel * 4))) && (dma_[channel].control & dma_busy))
             ready |= 1u << channel;
@@ -348,7 +359,7 @@ bool Machine::clock_dma() {
             }
         }
         ready &= ~(1u << best);
-        const bool granted = best == 6 ? clock_otc() : (best == 4 ? clock_spu_dma() : clock_gpu_dma());
+        const bool granted = best == 6 ? clock_otc() : (best == 2 ? clock_gpu_dma() : clock_device_dma(best));
         if (granted) return true;
     }
     return false;
@@ -414,15 +425,16 @@ bool Machine::clock_gpu_dma() {
     return true;
 }
 
-bool Machine::clock_spu_dma() {
-    auto& channel = dma_[4];
-    auto& transfer = spu_dma_;
-    if (!(dma_control_ & spu_dma_enable) || !(channel.control & dma_busy)) return false;
+bool Machine::clock_device_dma(unsigned index) {
+    auto& channel = dma_[index];
+    auto& transfer = device_dma_[index];
     const auto sync = (channel.control >> 9) & 3u;
     const bool from_ram = (channel.control & 1u) != 0;
     const bool forced = sync == 0 && (transfer.blocks || (channel.control & dma_trigger));
-    if (sync >= 2 || (!spu_.dma_request(from_ram) && !forced))
-        return false;
+    if (sync >= 2 || (index != 4 && (from_ram != (index == 0)))) return false;
+    const bool request = index == 0 ? mdec_.dma_in() : index == 1 ? mdec_.dma_out()
+        : index == 3 ? cdrom_.dma_request() : spu_.dma_request(from_ram);
+    if (!request && !(forced && (index == 4 || (index == 3 && transfer.blocks)))) return false;
     if (transfer.wait) {
         --transfer.wait;
         return true;
@@ -435,13 +447,19 @@ bool Machine::clock_spu_dma() {
         if (!transfer.words) transfer.words = 0x10000;
     }
     if (transfer.address >= ram_window) {
-        finish_dma(4, true);
+        finish_dma(index, true);
         transfer = {};
         return true;
     }
     const auto offset = transfer.address & (ram_size - 1);
-    if (from_ram) spu_.dma_write(read_le_word(ram_, offset));
-    else write_le_word(ram_, offset, spu_.dma_read(), full_word);
+    if (from_ram) {
+        const auto word = read_le_word(ram_, offset);
+        if (index == 0) mdec_.write_command(word);
+        else spu_.dma_write(word);
+    } else {
+        const auto word = index == 1 ? mdec_.read_data() : index == 3 ? cdrom_.dma_read() : spu_.dma_read();
+        write_le_word(ram_, offset, word, full_word);
+    }
     transfer.address = ((channel.control & 2) ? transfer.address - 4 : transfer.address + 4) & dma_address_mask;
     if (!--transfer.words) {
         --transfer.blocks;
@@ -450,13 +468,13 @@ bool Machine::clock_spu_dma() {
             channel.block = (channel.block & 0xffff) | ((transfer.blocks & 0xffff) << 16);
         }
         if (!transfer.blocks) {
-            finish_dma(4, false);
+            finish_dma(index, false);
             return true;
         }
         transfer.words = channel.block & 0xffff;
         if (!transfer.words) transfer.words = 0x10000;
     }
-    transfer.wait = 3;
+    transfer.wait = index == 4 ? 3 : index == 3 ? 23 : 0;
     return true;
 }
 

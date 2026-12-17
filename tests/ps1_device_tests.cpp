@@ -4,6 +4,7 @@
 #include <rse/devices/ps1_cdrom.hpp>
 #include <rse/devices/ps1_sio0.hpp>
 #include <rse/video/ps1_gpu.hpp>
+#include <rse/video/ps1_mdec.hpp>
 
 #include <initializer_list>
 #include <iostream>
@@ -168,7 +169,7 @@ void controller() {
 }
 
 void empty_cdrom() {
-    rse::devices::Ps1EmptyCdrom drive;
+    rse::devices::Ps1Cdrom drive;
     drive.write(0, 1);
     drive.write(2, 0x1f);
     drive.write(0, 0);
@@ -183,8 +184,104 @@ void empty_cdrom() {
     drive.write(3, 0x1f);
     check(!drive.irq(), "CD acknowledgement did not lower IRQ output");
     drive.clock();
+    drive.clock();
     check(drive.irq() && (drive.read(3) & 31) == 5 && drive.read(1) == 8 && drive.read(1) == 0x40,
           "empty drive GetID completion incorrect");
+}
+
+class TestDisc final : public rse::media::Ps1Disc {
+public:
+    std::span<const rse::media::DiscTrack> tracks() const override { return tracks_; }
+    unsigned leadout() const override { return 8; }
+    rse::media::DiscRegion region() const override { return rse::media::DiscRegion::north_america; }
+    bool read_sector(unsigned lba, rse::media::DiscSector& output) override {
+        if (lba >= leadout()) return false;
+        output = {};
+        output.bytes[12] = 0;
+        output.bytes[13] = 2;
+        output.bytes[14] = static_cast<std::uint8_t>(lba);
+        output.bytes[15] = 2;
+        output.bytes[24] = static_cast<std::uint8_t>(lba);
+        output.bytes[25] = 0x22;
+        output.bytes[26] = 0x33;
+        output.bytes[27] = 0x44;
+        return true;
+    }
+private:
+    std::array<rse::media::DiscTrack, 1> tracks_{{{1, 0, 0, false}}};
+};
+
+void disc_commands() {
+    TestDisc disc;
+    rse::devices::Ps1Cdrom drive(&disc);
+    const auto wait = [&](unsigned ticks) {
+        for (unsigned i = 0; i < ticks; ++i) drive.clock();
+    };
+    const auto command = [&](std::uint8_t op, std::initializer_list<std::uint8_t> params) {
+        drive.write(0, 0);
+        for (const auto param : params) drive.write(2, param);
+        drive.write(1, op);
+        wait(24'999);
+        check(!drive.irq(), "CD command IRQ arrived early");
+        wait(1);
+        drive.write(0, 1);
+        check(drive.irq() && (drive.read(3) & 7) == 3, "CD command lacked INT3 acknowledgement");
+    };
+    const auto ack = [&] {
+        drive.write(0, 1);
+        drive.write(3, 7);
+    };
+    drive.write(0, 1);
+    drive.write(2, 31);
+    command(0x13, {});
+    check(drive.read(1) == 2 && drive.read(1) == 1 && drive.read(1) == 1, "CD track table incorrect");
+    ack();
+    command(0x02, {0, 2, 3});
+    ack();
+    command(0x06, {});
+    ack();
+    wait(120'035);
+    check(!drive.irq() && !drive.dma_request(), "CD seek completed early");
+    wait(1);
+    check((drive.read(3) & 7) == 1 && drive.sectors_read() == 1 && !drive.dma_request(),
+          "CD sector IRQ or FIFO gating incorrect");
+    drive.write(0, 0);
+    drive.write(3, 0x80);
+    check(drive.dma_request() && drive.dma_read() == 0x44332203, "CD data FIFO used the wrong LBA or offset");
+    ack();
+    wait(451'584);
+    check(drive.sectors_read() == 2 && drive.dma_read() == 0, "new sector overwrote an outstanding DMA buffer");
+    drive.write(0, 0);
+    drive.write(3, 0);
+    drive.write(3, 0x80);
+    check(drive.dma_read() == 0x44332204, "CD sequential read did not advance to the next sector");
+}
+
+void movie_decode() {
+    rse::video::Ps1Mdec mdec;
+    check(mdec.status() == 0x80040000, "MDEC reset status incorrect");
+    mdec.write_control(0x60000000);
+    mdec.write_command(0x60000000); // Load a scale matrix with only the DC row enabled.
+    for (unsigned i = 0; i < 32; ++i)
+        mdec.write_command(i < 4 ? 0x40004000 : 0);
+    mdec.write_command(0x28000001); // One word, unsigned 8-bit monochrome.
+    mdec.write_command(0xfe000020); // DC=32, q=0, then EOB.
+    for (unsigned tick = 0; tick < 447; ++tick) mdec.clock();
+    check(!mdec.dma_out(), "MDEC exposed output before the decode interval elapsed");
+    mdec.clock();
+    check(mdec.dma_out(), "MDEC did not assert output DMA request");
+    for (unsigned i = 0; i < 16; ++i)
+        check(mdec.read_data() == 0x84848484, "MDEC monochrome IDCT reference mismatch");
+    check(!mdec.dma_out(), "MDEC emitted extra monochrome words");
+
+    mdec.write_command(0x30000006); // Six neutral blocks, unsigned RGB24.
+    for (unsigned i = 0; i < 6; ++i) mdec.write_command(0xfe000000);
+    for (unsigned tick = 0; tick < 448 * 6; ++tick) mdec.clock();
+    for (unsigned i = 0; i < 192; ++i)
+        check(mdec.dma_out() && mdec.read_data() == 0x80808080, "MDEC RGB24 neutral block reference mismatch");
+    check(!mdec.dma_out(), "MDEC emitted extra RGB24 words");
+    mdec.write_control(0x80000000);
+    check(mdec.status() == 0x80040000, "MDEC command reset did not discard the FIFOs");
 }
 
 void sound_ram_port() {
@@ -217,6 +314,8 @@ int main() {
         geometry();
         controller();
         empty_cdrom();
+        disc_commands();
+        movie_decode();
         sound_ram_port();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

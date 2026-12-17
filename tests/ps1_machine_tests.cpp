@@ -224,6 +224,29 @@ void instruction_cache_invalidation() {
     check(word(machine.ram(), 0x100) == 0x24020002, "isolated tag write touched main RAM");
 }
 
+void movie_dma() {
+    Rom rom;
+    rom.put(0, {
+        lui(8, 0xbf80), lui(1, 0x6000), sw(1, 8, 0x1824),
+        lui(1, 0x2800), ori(1, 1, 1), sw(1, 8, 0x1820),
+        lui(1, 0xfe00), sw(1, 0, 0x100),
+        lui(1, 0x0765), ori(1, 1, 0x43a9), sw(1, 8, 0x10f0),
+        lui(1, 0x0083), sw(1, 8, 0x10f4),
+        addiu(1, 0, 0x100), sw(1, 8, 0x1080), lui(1, 1), ori(1, 1, 1), sw(1, 8, 0x1084),
+        lui(1, 0x0100), ori(1, 1, 0x0201), sw(1, 8, 0x1088),
+        addiu(1, 0, 0x180), sw(1, 8, 0x1090), lui(1, 1), ori(1, 1, 16), sw(1, 8, 0x1094),
+        lui(1, 0x0100), ori(1, 1, 0x0200), sw(1, 8, 0x1098),
+    });
+    Machine board(rom.bytes);
+    board.advance_to(450);
+    check(word(board.ram(), 0x180) == 0 && (board.interrupt_status() & 8),
+          "MDEC output DMA ran before decode, or input DMA did not interrupt");
+    board.advance_to(600);
+    for (unsigned i = 0; i < 16; ++i)
+        check(word(board.ram(), 0x180 + 4 * i) == 0x80808080, "MDEC decoded data missing from RAM");
+    check(word(board.ram(), 0x1c0) == 0 && !board.faulted(), "MDEC DMA exceeded requested output range");
+}
+
 void unaligned_store_and_timer_flags() {
     Rom rom;
     rom.put(0, {
@@ -358,6 +381,7 @@ int main(int argc, char** argv) {
         dma_error_and_retry();
         gpu_dma_order();
         instruction_cache_invalidation();
+        movie_dma();
         unaligned_store_and_timer_flags();
         unsupported_operation_is_bounded();
     } catch (const std::exception& error) {
