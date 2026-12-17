@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rse/media/ps1_chd.hpp>
+#include <rse/media/ps1_card_file.hpp>
 #include <rse/systems/ps1/machine.hpp>
 
 #include <algorithm>
@@ -27,11 +28,12 @@ using Arg = std::basic_string_view<Path::value_type>;
 struct Capture { Tick tick{}; Path path; };
 struct Pad { Tick press{}, release{}; std::uint16_t buttons{}; };
 struct Options {
-    Path firmware, disc;
+    Path firmware, disc, card, wav;
     Tick ticks{};
     std::vector<Capture> captures;
     std::vector<Pad> pads;
     bool trace{};
+    bool analog{};
 };
 
 Tick number(Arg arg, int base = 10) {
@@ -59,6 +61,9 @@ Options parse(int argc, Path::value_type** argv) {
         };
         if (flag == RSE_PS1_ARG("--bios")) options.firmware = next();
         else if (flag == RSE_PS1_ARG("--disc")) options.disc = next();
+        else if (flag == RSE_PS1_ARG("--card")) options.card = next();
+        else if (flag == RSE_PS1_ARG("--wav")) options.wav = next();
+        else if (flag == RSE_PS1_ARG("--analog")) options.analog = true;
         else if (flag == RSE_PS1_ARG("--ticks")) options.ticks = number(next());
         else if (flag == RSE_PS1_ARG("--capture")) options.captures.push_back({number(next()), Path(next())});
         else if (flag == RSE_PS1_ARG("--pulse")) {
@@ -72,7 +77,8 @@ Options parse(int argc, Path::value_type** argv) {
     }
     if (options.firmware.empty() || !options.ticks)
         throw std::invalid_argument("usage: rse-ps1 --bios ROM [--disc CHD] --ticks N "
-                                    "[--capture TICK PPM]... [--pulse PRESS RELEASE HEX-MASK]... [--trace]");
+                                    "[--capture TICK PPM]... [--pulse PRESS RELEASE HEX-MASK]... "
+                                    "[--card PATH] [--wav PATH] [--analog] [--trace]");
     Tick prior = 0;
     for (const auto& capture : options.captures) {
         if (capture.tick < prior || capture.tick > options.ticks)
@@ -205,6 +211,40 @@ void print_disc(rse::media::Ps1Disc& disc) {
     if (!boot.empty()) std::cout << "boot=" << boot << '\n';
 }
 
+class Wav {
+public:
+    Wav(const Path& path, Tick ticks) {
+        const auto samples = ticks / 768;
+        if (samples > (0xffffffffu - 36) / 4) throw std::invalid_argument("WAV budget exceeds RIFF capacity");
+        out_.open(path, std::ios::binary);
+        if (!out_) throw std::runtime_error("cannot open WAV capture");
+        out_.write("RIFF", 4);
+        write(36 + static_cast<unsigned>(samples) * 4, 4);
+        out_.write("WAVEfmt ", 8);
+        write(16, 4);
+        write(1, 2);
+        write(2, 2);
+        write(44100, 4);
+        write(44100 * 4, 4);
+        write(4, 2);
+        write(16, 2);
+        out_.write("data", 4);
+        write(static_cast<unsigned>(samples) * 4, 4);
+    }
+    void sample(rse::audio::Ps1SpuPort::Stereo stereo) {
+        for (auto channel : stereo) write(static_cast<std::uint16_t>(channel), 2);
+    }
+    void finish() {
+        out_.close();
+        if (!out_) throw std::runtime_error("could not save WAV capture");
+    }
+private:
+    void write(unsigned value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) out_.put(static_cast<char>(value >> (8 * i)));
+    }
+    std::ofstream out_;
+};
+
 int run(const Options& options) {
     std::vector<std::uint8_t> firmware(Machine::rom_size);
     std::ifstream rom(options.firmware, std::ios::binary);
@@ -214,6 +254,17 @@ int run(const Options& options) {
     auto disc = options.disc.empty() ? nullptr : rse::media::open_ps1_chd(options.disc);
     if (disc) print_disc(*disc);
     Machine machine(firmware, disc.get());
+    std::optional<rse::media::Ps1CardFile> card;
+    if (!options.card.empty()) {
+        card.emplace(options.card);
+        machine.attach_card(&card->card());
+    }
+    if (options.analog) machine.set_pad_axes(std::array<std::uint8_t, 4>{128, 128, 128, 128});
+    std::optional<Wav> wav;
+    if (!options.wav.empty()) {
+        wav.emplace(options.wav, options.ticks);
+        machine.set_audio_sink([&](Tick, auto stereo) { wav->sample(stereo); });
+    }
     std::size_t capture = 0, pulse = 0;
     bool pressed = false;
     do {
@@ -238,6 +289,8 @@ int run(const Options& options) {
             pressed = true;
         }
     } while (machine.tick() < options.ticks);
+    if (card) card->flush();
+    if (wav) wav->finish();
     std::cout << "tick=" << machine.tick() << " frames=" << machine.gpu().frames()
               << " sectors=" << machine.sectors_read() << " pc=" << std::hex << machine.cpu_state().pc
               << " irq=" << machine.interrupt_status() << '\n';

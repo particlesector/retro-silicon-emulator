@@ -236,8 +236,29 @@ void movie_dma() {
         lui(1, 0x0100), ori(1, 1, 0x0201), sw(1, 8, 0x1088),
         addiu(1, 0, 0x180), sw(1, 8, 0x1090), lui(1, 1), ori(1, 1, 16), sw(1, 8, 0x1094),
         lui(1, 0x0100), ori(1, 1, 0x0200), sw(1, 8, 0x1098),
+        // A looping ADPCM tone starts while the movie output DMA is pending.
+        ori(1, 0, 0x0010), imm(41, 8, 1, 0x1daa),
+        ori(1, 0, 0x0200), imm(41, 8, 1, 0x1da6),
+        ori(1, 0, 0x0300), imm(41, 8, 1, 0x1da8),
+        ori(1, 0, 0x1111), imm(41, 8, 1, 0x1da8), imm(41, 8, 1, 0x1da8),
+        imm(41, 8, 1, 0x1da8), imm(41, 8, 1, 0x1da8), imm(41, 8, 1, 0x1da8),
+        imm(41, 8, 1, 0x1da8), imm(41, 8, 1, 0x1da8),
+        lui(1, 0x3fff), ori(1, 1, 0x3fff), sw(1, 8, 0x1d80), sw(1, 8, 0x1c00),
+        lui(1, 0x0200), ori(1, 1, 0x1000), sw(1, 8, 0x1c04),
+        ori(1, 0, 0x000f), imm(41, 8, 1, 0x1c08),
+        ori(1, 0, 0xc000), imm(41, 8, 1, 0x1daa),
+        ori(1, 0, 1), imm(41, 8, 1, 0x1d88),
     });
     Machine board(rom.bytes);
+    unsigned samples = 0;
+    rse::Tick first_audible = 0;
+    board.set_audio_sink([&](rse::Tick tick, auto sample) {
+        ++samples;
+        check(tick == samples * 768 && sample[0] == sample[1] &&
+                  word(board.ram(), 0x180) == 0x80808080,
+              "movie video and stereo PCM were delivered out of order");
+        if (sample[0] && !first_audible) first_audible = tick;
+    });
     board.advance_to(450);
     check(word(board.ram(), 0x180) == 0 && (board.interrupt_status() & 8),
           "MDEC output DMA ran before decode, or input DMA did not interrupt");
@@ -245,6 +266,9 @@ void movie_dma() {
     for (unsigned i = 0; i < 16; ++i)
         check(word(board.ram(), 0x180 + 4 * i) == 0x80808080, "MDEC decoded data missing from RAM");
     check(word(board.ram(), 0x1c0) == 0 && !board.faulted(), "MDEC DMA exceeded requested output range");
+    board.advance_to(768 * 32);
+    check(samples == 32 && first_audible != 0 && first_audible <= 4 * 768,
+          "movie output and PCM timestamps drifted under split stepping");
 }
 
 void unaligned_store_and_timer_flags() {

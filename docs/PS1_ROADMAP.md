@@ -189,13 +189,39 @@ cutscene audio sync and sustained play have later acceptance gates.
 
 ## PS1-4 · Stereo, analog controls and memory cards
 
-- [ ] Verify deterministic 44.1 kHz stereo PCM for SPU voices, pitch,
+- [x] Verify deterministic 44.1 kHz stereo PCM for SPU voices, pitch,
   envelopes, interpolation, reverb and DMA interrupts. Exercise XA and CD-DA
   playback and verify video/audio alignment with a timed movie fixture.
-- [ ] Verify digital and DualShock analog input through the emulated serial
+- [x] Verify digital and DualShock analog input through the emulated serial
   interface. Exercise memory-card reads, writes and checksums. Reopen a card
   written by a previous process and verify its data. Confirm a failed host
   write preserves the last valid card.
+
+The Windows headless CLI writes stereo PCM with `--wav PATH` and attaches a
+128 KiB raw card in port 1 with `--card PATH`. A new card is formatted in
+memory and saved after a successful guest write. `--analog` attaches a
+DualShock with centered axes. The board API accepts axis values and emits PCM
+with the corresponding machine tick.
+
+Authored fixtures cover SPU playback, stereo gain, pitch, interpolation,
+envelopes, reverb and DMA interrupts. CD fixtures check XA and CD-DA sample
+delivery against the sector clock. The movie fixture checks MDEC output DMA
+and audible PCM on the same board timeline across split runs. Separate CTest
+processes write and reopen the serial card image. A Windows file lock forces
+replacement to fail, then the test verifies the prior image and retries.
+
+Windows x64 Debug and Release each passed all 39 headless tests with CHD
+support enabled. All six CPU and PS1 tests passed a Release build with
+`/W4 /WX`. In digital pad mode, Resident Evil reproduced the PS1-3 hallway
+frame at tick 700,000,000 with RGB digest `e58c400303de2eee`.
+
+SPU volume sweeps, noise, exact reverb resampling, exact key-on timing and
+hardware-accurate 18.9 kHz XA resampling remain outside the verified model.
+The DualShock models input and serial configuration. Physical rumble and
+live audio-device validation are outside the headless run.
+[SPU reference](https://psx-spx.consoledev.net/soundprocessingunitspu/) ·
+[XA reference](https://psx-spx.consoledev.net/cdromformat/) ·
+[Serial peripherals reference](https://psx-spx.consoledev.net/controllersandmemorycards/)
 
 ## PS1-5 · Packaged native gameplay
 

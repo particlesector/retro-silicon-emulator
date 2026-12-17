@@ -132,6 +132,9 @@ void Machine::advance_to(Tick target) {
         sio0_irq_ = sio_irq;
         cdrom_.clock();
         mdec_.clock();
+        const bool sample_due = tick_ % 768 == 0;
+        audio::Ps1SpuPort::Stereo pcm{};
+        if (sample_due) pcm = spu_.sample(cdrom_.audio_sample());
         const bool cd_irq = cdrom_.irq();
         if (cd_irq && !cd_irq_) interrupt_status_ |= 1u << 2;
         cd_irq_ = cd_irq;
@@ -140,6 +143,7 @@ void Machine::advance_to(Tick target) {
         spu_irq_ = spu_irq;
         clock_timers(signals);
         cpu_.set_irq((interrupt_status_ & interrupt_mask_) != 0);
+        if (sample_due && audio_sink_) audio_sink_(tick_, pcm);
     }
 }
 

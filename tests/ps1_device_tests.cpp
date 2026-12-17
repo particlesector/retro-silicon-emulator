@@ -6,6 +6,7 @@
 #include <rse/video/ps1_gpu.hpp>
 #include <rse/video/ps1_mdec.hpp>
 
+#include <algorithm>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -304,6 +305,111 @@ void sound_ram_port() {
     spu.write(0x1a6, 0, 0xffff);
     check(!spu.irq() && spu.dma_read() == 0x44332211, "SPU address wrap or IRQ acknowledgement incorrect");
 }
+
+void stereo_mixer() {
+    using Spu = rse::audio::Ps1SpuPort;
+    const auto run = [](unsigned pitch, bool echo) {
+        Spu spu;
+        const auto write = [&](unsigned address, std::uint16_t value) { spu.write(address, value, 0xffff); };
+        write(0x1a6, 0x200);
+        spu.dma_write(0x27100300); // End/repeat, alternating sample amplitudes.
+        for (unsigned word = 0; word < 3; ++word) spu.dma_write(0x27102710);
+        write(0x180, 0x3fff);
+        write(0x182, 0x3fff);
+        write(0, 0x3fff);
+        write(2, 0x2000);
+        write(4, static_cast<std::uint16_t>(pitch));
+        write(6, 0x200);
+        write(8, 0x000f);
+        write(10, 0);
+        write(14, 0x200);
+        if (echo) {
+            write(0x1a2, 0x400);
+            write(0x184, 0x7fff);
+            write(0x198, 1);
+            write(0x1dc, 1);
+            write(0x1d4, 1);
+            write(0x1c4, 0x7fff);
+            write(0x1c8, 0x7fff);
+            write(0x1fc, 0x7fff);
+            write(0x1f4, 1);
+            write(0x1f8, 1);
+        }
+        write(0x1aa, echo ? 0xc080 : 0xc000);
+        write(0x188, 1);
+        std::array<Spu::Stereo, 64> pcm{};
+        for (auto& sample : pcm) sample = spu.sample();
+        check(pcm[0] == Spu::Stereo{} && spu.read(12) > 0, "SPU attack envelope");
+        write(0x18c, 1);
+        for (unsigned i = 0; i < 32; ++i) (void)spu.sample();
+        check(spu.read(12) == 0, "SPU release envelope");
+        return pcm;
+    };
+    const auto normal = run(4096, false);
+    check(normal == run(4096, false), "SPU nondeterministic PCM");
+    check(std::ranges::any_of(normal, [](auto s) { return s[0] > 1000 && s[1] > 0 && s[1] < s[0]; }),
+          "SPU ADPCM stereo gain or Gaussian playback");
+    check(normal != run(2048, false), "SPU pitch had no effect");
+    check(normal != run(4096, true), "SPU reverb routing had no effect");
+}
+
+void cd_audio() {
+    class AudioDisc final : public rse::media::Ps1Disc {
+    public:
+        explicit AudioDisc(bool xa) : xa_(xa) { track_[0].audio = !xa; }
+        std::span<const rse::media::DiscTrack> tracks() const override { return track_; }
+        unsigned leadout() const override { return 4; }
+        rse::media::DiscRegion region() const override { return rse::media::DiscRegion::north_america; }
+        bool read_sector(unsigned, rse::media::DiscSector& sector) override {
+            sector = {};
+            sector.audio = !xa_;
+            if (xa_) {
+                sector.bytes[15] = 2;
+                sector.bytes[18] = 0x64;
+                sector.bytes[19] = 1;
+                for (unsigned group = 0; group < 18; ++group)
+                    std::fill_n(sector.bytes.begin() + 40 + group * 128, 112, std::uint8_t{0x21});
+            } else {
+                for (unsigned i = 0; i < 2352; i += 4) {
+                    sector.bytes[i] = 0x12;
+                    sector.bytes[i + 1] = 0x34;
+                    sector.bytes[i + 2] = 0xed;
+                    sector.bytes[i + 3] = 0xcc;
+                }
+            }
+            return true;
+        }
+    private:
+        bool xa_;
+        std::array<rse::media::DiscTrack, 1> track_{{{1, 0, 0, false}}};
+    };
+    const auto run = [](bool xa) {
+        AudioDisc disc(xa);
+        rse::devices::Ps1Cdrom cd(&disc);
+        const auto wait = [&](unsigned count) { for (unsigned i = 0; i < count; ++i) cd.clock(); };
+        const auto ack = [&] { cd.write(0, 1); cd.write(3, 7); cd.write(0, 0); };
+        if (xa) {
+            cd.write(2, 0x40);
+            cd.write(1, 0x0e);
+            wait(25000);
+            ack();
+        }
+        cd.write(1, xa ? 6 : 3);
+        wait(25000);
+        ack();
+        wait(451583);
+        check(cd.audio_sample() == rse::devices::Ps1Cdrom::Stereo{}, "CD audio arrived before sector cadence");
+        wait(1);
+        std::array<rse::devices::Ps1Cdrom::Stereo, 256> output{};
+        for (auto& sample : output) sample = cd.audio_sample();
+        return output;
+    };
+    const auto cdda = run(false);
+    check(cdda.front() == rse::devices::Ps1Cdrom::Stereo{0x1234, -0x1234}, "CD-DA stereo sample order");
+    const auto xa = run(true);
+    check(xa == run(true) && std::ranges::any_of(xa, [](auto s) { return s[0] > 1000 && s[1] > s[0]; }),
+          "XA stereo decode or resampling");
+}
 }
 
 int main() {
@@ -317,6 +423,8 @@ int main() {
         disc_commands();
         movie_decode();
         sound_ram_port();
+        stereo_mixer();
+        cd_audio();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

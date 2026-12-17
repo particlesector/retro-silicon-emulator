@@ -10,7 +10,10 @@
 #include <rse/video/ps1_mdec.hpp>
 
 #include <array>
+#include <functional>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace rse::ps1 {
@@ -40,6 +43,12 @@ public:
     [[nodiscard]] unsigned sectors_read() const { return cdrom_.sectors_read(); }
     // Input changes take effect at the current machine tick.
     void set_pad_buttons(std::uint16_t pressed) { sio0_.set_buttons(pressed); }
+    // Right X/Y followed by left X/Y, centered at 128. No axes selects a digital pad.
+    void set_pad_axes(std::optional<std::array<std::uint8_t, 4>> axes) { sio0_.set_analog(axes); }
+    // The caller retains ownership and keeps the card alive until detached.
+    void attach_card(devices::Ps1Card* card) { sio0_.attach_card(card); }
+    // Called synchronously on each 44.1 kHz sample boundary. The callback must not reenter the machine.
+    void set_audio_sink(std::function<void(Tick, audio::Ps1SpuPort::Stereo)> sink) { audio_sink_ = std::move(sink); }
 
 private:
     struct Timer {
@@ -105,6 +114,7 @@ private:
     video::Ps1Mdec mdec_;
     bool cd_irq_{};
     audio::Ps1SpuPort spu_;
+    std::function<void(Tick, audio::Ps1SpuPort::Stereo)> audio_sink_;
     bool spu_irq_{};
     cpu::R3000a cpu_;
 };
