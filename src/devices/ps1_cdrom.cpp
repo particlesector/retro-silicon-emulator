@@ -13,6 +13,10 @@ constexpr std::uint8_t complete_irq = 2;
 constexpr std::uint8_t acknowledge_irq = 3;
 constexpr std::uint8_t end_irq = 4;
 constexpr std::uint8_t error_irq = 5;
+constexpr int xa_filter[29][7]{
+#include "ps1_xa_filter.inc"
+};
+std::int16_t clip(int v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); }
 
 std::optional<unsigned> from_bcd(unsigned value) {
     if ((value & 15) > 9 || (value >> 4) > 9) return {};
@@ -79,6 +83,13 @@ void Ps1Cdrom::write(unsigned port, std::uint8_t value) {
             response_index_ = response_size_;
         }
         if (value & 0x40) parameter_count_ = 0;
+    } else if (index_ == 2 && (port == 2 || port == 3)) {
+        pending_volume_[port - 2] = value;
+    } else if (index_ == 3 && (port == 1 || port == 2)) {
+        pending_volume_[port + 1] = value;
+    } else if (index_ == 3 && port == 3) {
+        xa_muted_ = (value & 1) != 0;
+        if (value & 0x20) volume_ = pending_volume_;
     }
 }
 
@@ -143,6 +154,7 @@ void Ps1Cdrom::complete_command() {
     };
     const auto begin_stream = [&](Activity activity) {
         if (!disc_) { error(0x80); return; }
+        if (location_pending_ || activity_ != activity) reset_audio_stream();
         if (location_pending_) {
             sector_cycles_ = seek_delay();
             position_ = location_;
@@ -157,7 +169,13 @@ void Ps1Cdrom::complete_command() {
     };
 
     switch (command_) {
-    case 0x01: case 0x0b: case 0x0c:
+    case 0x0b: case 0x0c:
+        if (expect(0)) {
+            muted_ = command_ == 0x0b;
+            respond(acknowledge_irq, {stat});
+        }
+        break;
+    case 0x01:
         if (expect(0)) respond(acknowledge_irq, {stat});
         break;
     case 0x02: {
@@ -197,6 +215,7 @@ void Ps1Cdrom::complete_command() {
         if (!expect(0)) break;
         activity_ = Activity::stopped;
         sector_cycles_ = 0;
+        reset_audio_stream();
         if (command_ == 0x0a || command_ == 0x1c) {
             mode_ = command_ == 0x0a ? 0x20 : 0;
             location_pending_ = sector_valid_ = false;
@@ -267,6 +286,7 @@ void Ps1Cdrom::complete_command() {
         if (!expect(0)) break;
         if (!disc_ || location_ >= disc_->leadout()) { error(0x80); break; }
         activity_ = Activity::seeking;
+        reset_audio_stream();
         begin_operation(seek_delay());
         break;
     case 0x19:
@@ -330,6 +350,7 @@ void Ps1Cdrom::clock_sector() {
     sector_valid_ = true;
     sector_ = sector;
     if (activity_ == Activity::playing) {
+        if (sector.audio) decode_audio(sector);
         if ((mode_ & 4) && last_position_ % 16 == 0) {
             const auto msf = to_msf(last_position_ + media::cd_leadin_frames);
             respond(ready_irq, {drive_status(), bcd(next->number), 1, msf[0], msf[1], msf[2], 0, 0});
@@ -337,9 +358,92 @@ void Ps1Cdrom::clock_sector() {
         return;
     }
     const bool xa_audio = sector.bytes[15] == 2 && (sector.bytes[18] & 0x44) == 0x44;
-    if ((mode_ & 0x40) && xa_audio) return;
-    if (sector.audio && !(mode_ & 1)) return;
+    if ((mode_ & 0x40) && xa_audio) {
+        if (!(mode_ & 8) || (sector.bytes[16] == filter_file_ && sector.bytes[17] == filter_channel_))
+            decode_audio(sector);
+        return;
+    }
+    if (sector.audio) {
+        if (!(mode_ & 1)) return;
+        decode_audio(sector);
+    }
     respond(ready_irq, {drive_status()});
+}
+
+void Ps1Cdrom::reset_audio_stream() {
+    audio_.clear();
+    xa_history_ = {};
+    xa_ring_ = {};
+    xa_phase_ = xa_position_ = 0;
+}
+
+void Ps1Cdrom::queue_audio(Stereo sample) {
+    constexpr unsigned capacity = 16'384;
+    if (audio_.size() < capacity) audio_.push_back(sample);
+}
+
+Ps1Cdrom::Stereo Ps1Cdrom::audio_sample() {
+    if (audio_.empty()) return {};
+    const auto s = audio_.front();
+    audio_.pop_front();
+    if (muted_) return {};
+    return {clip((s[0] * static_cast<int>(volume_[0]) + s[1] * static_cast<int>(volume_[3])) >> 7),
+            clip((s[0] * static_cast<int>(volume_[1]) + s[1] * static_cast<int>(volume_[2])) >> 7)};
+}
+
+void Ps1Cdrom::xa_sample(Stereo sample) {
+    xa_ring_[xa_position_++ & 31] = sample;
+    if (++xa_phase_ != 6) return;
+    xa_phase_ = 0;
+    for (unsigned phase = 0; phase < 7; ++phase) {
+        std::array<int, 2> sums{};
+        for (unsigned tap = 0; tap < 29; ++tap) {
+            const auto& s = xa_ring_[(xa_position_ - tap - 1) & 31];
+            for (unsigned side = 0; side < 2; ++side) sums[side] += (s[side] * xa_filter[tap][phase]) >> 15;
+        }
+        queue_audio({clip(sums[0]), clip(sums[1])});
+    }
+}
+
+void Ps1Cdrom::decode_audio(const media::DiscSector& sector) {
+    const auto& bytes = sector.bytes;
+    if (sector.audio) {
+        for (unsigned i = 0; i < bytes.size(); i += 4) {
+            queue_audio({static_cast<std::int16_t>((unsigned(bytes[i]) << 8) | bytes[i + 1]),
+                         static_cast<std::int16_t>((unsigned(bytes[i + 2]) << 8) | bytes[i + 3])});
+        }
+        return;
+    }
+    const bool stereo = (bytes[19] & 1) != 0;
+    const bool half_rate = (bytes[19] & 4) != 0;
+    const bool eight_bit = (bytes[19] & 16) != 0;
+    constexpr std::array positive{0, 60, 115, 98};
+    constexpr std::array negative{0, 0, -52, -55};
+    for (unsigned group = 0; group < 18; ++group) {
+        const auto* data = bytes.data() + 24 + group * 128;
+        const unsigned units = eight_bit ? 4 : 8;
+        const auto decode = [&](unsigned unit, unsigned sample, unsigned side) {
+            const auto parameter = data[4 + unit];
+            const unsigned shift = (parameter & 15) <= 12 ? parameter & 15 : 9;
+            const auto filter = (parameter >> 4) & 3;
+            const auto packed = data[16 + sample * 4 + (eight_bit ? unit : unit / 2)];
+            const int value = eight_bit ? int(static_cast<std::int8_t>(packed)) * 256
+                : (static_cast<int>(((packed >> ((unit & 1) * 4)) & 15) ^ 8) - 8) * 4096;
+            auto& h = xa_history_[side];
+            const auto decoded = clip((value >> shift) + ((h[0] * positive[filter] + h[1] * negative[filter] + 32) >> 6));
+            h[1] = h[0];
+            h[0] = decoded;
+            return xa_muted_ ? std::int16_t{} : decoded;
+        };
+        for (unsigned unit = 0; unit < units; unit += stereo ? 2 : 1) {
+            for (unsigned sample = 0; sample < 28; ++sample) {
+                const auto left = decode(unit, sample, 0);
+                const auto right = stereo ? decode(unit + 1, sample, 1) : left;
+                xa_sample({left, right});
+                if (half_rate) xa_sample({left, right});
+            }
+        }
+    }
 }
 
 void Ps1Cdrom::request_data(bool enabled) {

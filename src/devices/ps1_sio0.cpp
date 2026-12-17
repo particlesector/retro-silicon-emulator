@@ -17,22 +17,53 @@ constexpr unsigned ack_duration = 68;
 }
 
 void Ps1Sio0::reset() {
+    auto* card = card_;
     *this = {};
+    card_ = card;
+    if (card_) card_->deselect();
 }
 
 void Ps1Sio0::write_mode(std::uint16_t value) {
     mode_ = value & 0x13f;
 }
 
+void Ps1Sio0::attach_card(Ps1Card* card) {
+    if (card_) card_->deselect();
+    card_ = card;
+    card_selected_ = false;
+    if (card_) card_->deselect();
+}
+
+void Ps1Sio0::set_analog(std::optional<std::array<std::uint8_t, 4>> axes) {
+    if (axes.has_value() != axes_.has_value()) {
+        analog_mode_ = axes.has_value();
+        analog_lock_ = config_mode_ = false;
+        rumble_map_.fill(0xff);
+    }
+    axes_ = axes;
+}
+
 void Ps1Sio0::write_control(std::uint16_t value) {
     if (value & reset_command) {
         const auto attached_buttons = buttons_;
+        const auto attached_axes = axes_;
+        const auto attached_mode = analog_mode_;
+        const auto attached_config = config_mode_;
+        const auto attached_lock = analog_lock_;
+        const auto attached_rumble = rumble_map_;
         reset();
         buttons_ = attached_buttons;
+        axes_ = attached_axes;
+        analog_mode_ = attached_mode;
+        config_mode_ = attached_config;
+        analog_lock_ = attached_lock;
+        rumble_map_ = attached_rumble;
         return;
     }
     if ((value ^ control_) & (select_enable | port_select)) {
         pad_stage_ = 0;
+        card_selected_ = false;
+        if (card_) card_->deselect();
         ack_delay_ = ack_ticks_ = 0;
     }
     control_ = value & 0x3f07;
@@ -96,30 +127,75 @@ void Ps1Sio0::finish_transmit() {
     std::uint8_t response = 0xff;
     bool ack = false;
     if ((control_ & (port_select | select_enable)) == select_enable) {
-        switch (pad_stage_) {
-        case 0:
-            if (transmit_ == 1) { pad_stage_ = 1; ack = true; }
-            else pad_stage_ = 5;
-            break;
-        case 1:
-            if (transmit_ == 0x42) {
-                response = 0x41;
-                polled_buttons_ = static_cast<std::uint16_t>(~buttons_);
-                pad_stage_ = 2;
-                ack = true;
-            } else {
-                pad_stage_ = 5;
-            }
-            break;
-        case 2: response = 0x5a; pad_stage_ = 3; ack = true; break;
-        case 3: response = static_cast<std::uint8_t>(polled_buttons_); pad_stage_ = 4; ack = true; break;
-        case 4: response = static_cast<std::uint8_t>(polled_buttons_ >> 8); pad_stage_ = 5; break;
-        default: break;
+        if (card_selected_) {
+            const auto reply = card_->exchange(transmit_);
+            response = reply.first;
+            ack = reply.second;
+            if (!ack) card_selected_ = false;
+        } else if (pad_stage_ == 0 && transmit_ == 0x81 && card_) {
+            pad_stage_ = 9;
+            card_selected_ = ack = true;
+        } else {
+            const auto reply = exchange_pad(transmit_);
+            response = reply.first;
+            ack = reply.second;
         }
     }
     if (control_ & (force_receive | select_enable)) push_receive(response);
     control_ &= static_cast<std::uint16_t>(~force_receive);
     if (ack) ack_delay_ = ack_latency;
+}
+
+std::pair<std::uint8_t, bool> Ps1Sio0::exchange_pad(std::uint8_t byte) {
+    const auto stage = pad_stage_++;
+    if (stage == 0) {
+        if (byte == 1) return {static_cast<std::uint8_t>(0xff), true};
+        pad_stage_ = 9;
+        return {static_cast<std::uint8_t>(0xff), false};
+    }
+    if (stage == 1) {
+        pad_command_ = byte;
+        const bool configuration = axes_ && config_mode_;
+        if (byte != 0x42 && !(axes_ && byte == 0x43) &&
+            !(configuration && byte >= 0x44 && byte <= 0x4d)) {
+            pad_stage_ = 9;
+            return {static_cast<std::uint8_t>(0xff), false};
+        }
+        pad_length_ = configuration || analog_mode_ ? 9 : 5;
+        pad_reply_ = {};
+        if (byte == 0x42 || (byte == 0x43 && !configuration)) {
+            const auto buttons = static_cast<std::uint16_t>(~buttons_);
+            pad_reply_[0] = static_cast<std::uint8_t>(buttons);
+            pad_reply_[1] = static_cast<std::uint8_t>(buttons >> 8);
+            if (axes_) std::copy(axes_->begin(), axes_->end(), pad_reply_.begin() + 2);
+        } else if (byte == 0x45) {
+            pad_reply_ = {3, 2, static_cast<std::uint8_t>(analog_mode_), 2, 1, 0};
+        } else if (byte == 0x47) {
+            pad_reply_ = {0, 0, 2, 0, 1, 0};
+        } else if (byte == 0x4d) {
+            pad_reply_ = rumble_map_;
+        }
+        return {static_cast<std::uint8_t>(configuration ? 0xf3 : analog_mode_ ? 0x73 : 0x41), true};
+    }
+    if (stage == 2) return {static_cast<std::uint8_t>(0x5a), true};
+    if (stage >= pad_length_ || stage >= 9) {
+        pad_stage_ = 9;
+        return {static_cast<std::uint8_t>(0xff), false};
+    }
+    const auto i = stage - 3;
+    if (i == 0 && pad_command_ == 0x43) config_mode_ = byte == 1;
+    if (pad_command_ == 0x44) {
+        if (i == 0 && byte <= 1) analog_mode_ = byte == 1;
+        if (i == 1) analog_lock_ = byte == 3;
+    }
+    if (i == 0 && pad_command_ == 0x46)
+        pad_reply_ = byte ? std::array<std::uint8_t, 6>{0, 0, 1, 1, 1, 0x14}
+                          : std::array<std::uint8_t, 6>{0, 0, 1, 2, 0, 0x0a};
+    if (i == 0 && pad_command_ == 0x4c) pad_reply_[3] = byte ? 7 : 4;
+    if (pad_command_ == 0x4d) rumble_map_[i] = byte;
+    const bool more = stage + 1 < pad_length_;
+    if (!more) pad_stage_ = 9;
+    return {pad_reply_[i], more};
 }
 
 void Ps1Sio0::update_irq() {

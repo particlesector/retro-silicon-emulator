@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <deque>
 
 namespace rse::devices {
 
@@ -22,6 +23,8 @@ public:
     [[nodiscard]] bool dma_request() const { return data_index_ < data_size_; }
     std::uint32_t dma_read();
     [[nodiscard]] unsigned sectors_read() const { return sectors_read_; }
+    using Stereo = std::array<std::int16_t, 2>;
+    Stereo audio_sample();
 
 private:
     enum class Activity { stopped, reading, seeking, playing };
@@ -29,6 +32,10 @@ private:
     void complete_command();
     void complete_operation();
     void clock_sector();
+    void decode_audio(const media::DiscSector& sector);
+    void xa_sample(Stereo sample);
+    void queue_audio(Stereo sample);
+    void reset_audio_stream();
     void request_data(bool enabled);
     std::uint8_t read_data();
     [[nodiscard]] std::uint8_t drive_status() const;
@@ -50,6 +57,12 @@ private:
     media::DiscSector sector_{};
     std::array<std::uint8_t, media::cd_sector_bytes> data_{};
     unsigned data_index_{}, data_size_{};
+    std::deque<Stereo> audio_;
+    std::array<unsigned, 4> volume_{128, 0, 128, 0}, pending_volume_{128, 0, 128, 0};
+    std::array<std::array<int, 2>, 2> xa_history_{};
+    std::array<Stereo, 32> xa_ring_{};
+    unsigned xa_position_{}, xa_phase_{};
+    bool muted_{}, xa_muted_{};
 };
 
 } // namespace rse::devices
